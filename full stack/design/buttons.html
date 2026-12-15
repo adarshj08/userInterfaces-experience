@@ -1,0 +1,670 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>iOS 26 Liquid Glass Toggle</title>
+  <style>
+    * {
+      box-sizing: border-box;
+      margin: 0;
+      padding: 0;
+    }
+
+    body {
+      min-height: 100vh;
+      padding: 20px;
+      display: grid;
+      place-items: center;
+      overflow: hidden;
+      background: rgb(0, 0, 0);
+      font-family: -apple-system, BlinkMacSystemFont, "SF Pro Display", "Segoe UI", sans-serif;
+    }
+
+    .slider-track {
+      position: relative;
+      width: 340px;
+      height: 140px;
+      border-radius: 70px;
+      overflow: visible;
+      touch-action: none;
+      cursor: pointer;
+    }
+
+    .slider-track:focus-visible {
+      outline: 2px solid rgba(10, 132, 255, 0.9);
+      outline-offset: 8px;
+    }
+
+    .slider-track.webgl-fallback {
+      --fallback-progress: 0;
+      background-color: #4a4a4e;
+      background: color-mix(
+        in srgb,
+        #167efb calc(var(--fallback-progress) * 100%),
+        #4a4a4e
+      );
+      box-shadow:
+        inset 0 2px 6px rgba(0, 0, 0, 0.28),
+        0 12px 30px rgba(0, 0, 0, 0.45);
+    }
+
+    .slider-track.webgl-fallback::after {
+      content: "";
+      position: absolute;
+      top: 16px;
+      left: 16px;
+      width: 156px;
+      height: 108px;
+      border-radius: 54px;
+      background: linear-gradient(180deg, #fff 0%, #ebebf0 100%);
+      box-shadow:
+        0 6px 16px rgba(0, 0, 0, 0.32),
+        0 2px 4px rgba(0, 0, 0, 0.2),
+        inset 0 1.5px 2px #fff;
+      transform: translateX(calc(var(--fallback-progress) * 168px));
+      transition: transform 0.35s cubic-bezier(0.22, 1, 0.36, 1);
+      pointer-events: none;
+    }
+
+    .slider-track.webgl-fallback #glassCanvas {
+      display: none;
+    }
+
+    @media (prefers-reduced-motion: reduce) {
+      .slider-track.webgl-fallback::after {
+        transition: none;
+      }
+    }
+
+    #glassCanvas {
+      position: absolute;
+      top: -40px;
+      left: -40px;
+      display: block;
+      width: calc(100% + 80px);
+      height: calc(100% + 80px);
+      pointer-events: auto;
+    }
+
+    .render-error {
+      position: absolute;
+      top: calc(100% + 14px);
+      left: 0;
+      width: 100%;
+      color: #ff9a9a;
+      font-size: 13px;
+      line-height: 1.4;
+      text-align: center;
+    }
+
+    .render-error[hidden] {
+      display: none;
+    }
+  </style>
+</head>
+<body>
+  <div
+    class="slider-track"
+    id="sliderTrack"
+    role="switch"
+    tabindex="0"
+    aria-label="Liquid glass toggle"
+    aria-checked="false"
+  >
+    <canvas id="glassCanvas" aria-hidden="true"></canvas>
+    <p class="render-error" id="renderError" role="alert" hidden></p>
+  </div>
+
+  <script>
+    const track = document.getElementById("sliderTrack");
+    const canvas = document.getElementById("glassCanvas");
+    const renderError = document.getElementById("renderError");
+    const gl = canvas.getContext("webgl2", { alpha: false, antialias: true });
+
+    function showRenderError(message) {
+      renderError.hidden = false;
+      renderError.textContent = message;
+    }
+
+    function initializeFallback() {
+      let value = 0;
+
+      function setValue(nextValue) {
+        value = nextValue;
+        track.style.setProperty("--fallback-progress", value);
+        track.setAttribute("aria-checked", String(value === 1));
+      }
+
+      function toggle() {
+        setValue(value === 0 ? 1 : 0);
+      }
+
+      track.addEventListener("pointerup", (event) => {
+        if (event.button === 0) toggle();
+      });
+      track.addEventListener("keydown", (event) => {
+        if ((event.key !== "Enter" && event.key !== " ") || event.repeat) return;
+        event.preventDefault();
+        toggle();
+      });
+      track.addEventListener("click", (event) => {
+        if (event.detail === 0) toggle();
+      });
+    }
+
+    if (!gl) {
+      track.classList.add("webgl-fallback");
+      console.warn("WebGL 2 is unavailable; using the CSS toggle fallback.");
+      initializeFallback();
+    } else {
+      const prefersReducedMotion = window.matchMedia("(prefers-reduced-motion: reduce)").matches;
+
+    const vertexSource = `#version 300 es
+      in vec2 aPosition;
+      void main() {
+        gl_Position = vec4(aPosition, 0.0, 1.0);
+      }
+    `;
+
+    const fragmentSource = `#version 300 es
+      precision highp float;
+
+      uniform vec2 uSize;
+      uniform vec2 uCanvasSize;
+      uniform vec2 uCanvasOffset;
+      uniform float uDpr;
+      uniform float uProgress;
+      uniform float uSpring;
+      uniform float uGlass;
+      uniform float uVelocity;
+
+      const float F0 = 0.035;
+
+      out vec4 outColor;
+
+      float sdRoundBox(vec2 p, vec2 halfSize, float radius) {
+        vec2 q = abs(p) - (halfSize - vec2(radius));
+        return length(max(q, 0.0)) + min(max(q.x, q.y), 0.0) - radius;
+      }
+
+      vec3 trackBackdrop(vec2 p) {
+        vec2 center = uSize * 0.5;
+        float distanceToTrack = sdRoundBox(
+          p - center,
+          vec2(center.x, center.y),
+          center.y
+        );
+
+        float trackMask = 1.0 - smoothstep(-0.75, 0.75, distanceToTrack);
+        vec2 environment = (p - center) / uSize;
+        float ambientGlow = exp(-dot(environment * vec2(1.2, 1.8), environment * vec2(1.2, 1.8)) * 2.5);
+        vec3 pageColor = vec3(0.086, 0.086, 0.094) +
+          vec3(0.008, 0.010, 0.014) * ambientGlow;
+        vec3 shadowedPage = pageColor * (1.0 - 0.24 * exp(-max(distanceToTrack, 0.0) * 0.16));
+        vec3 gray = vec3(0.29, 0.29, 0.31);
+        vec3 blue = vec3(0.086, 0.494, 0.984);
+        vec3 trackColor = mix(gray, blue, uProgress);
+        float topLight = 1.0 + 0.055 * (0.5 - p.y / uSize.y);
+        float insetShade = mix(0.93, 1.0, smoothstep(0.0, 10.0, -distanceToTrack));
+        float sheenCenter = mix(0.28, 0.72, uProgress) * uSize.x;
+        float softbox = exp(-pow((p.x - sheenCenter) / 36.0, 2.0)) *
+          exp(-pow((p.y - center.y) / (center.y * 1.2), 2.0));
+        trackColor = trackColor * topLight * insetShade +
+          vec3(0.7, 0.82, 1.0) * softbox * 0.045;
+
+        return mix(shadowedPage, trackColor, trackMask);
+      }
+
+      void main() {
+        vec2 p = gl_FragCoord.xy / uDpr;
+        p.y = uCanvasSize.y - p.y;
+        p -= uCanvasOffset;
+
+        vec3 color = trackBackdrop(p);
+        float press = clamp(uSpring, 0.0, 1.22);
+        float stretch = clamp(abs(uVelocity) * 0.035, 0.0, 0.18);
+        float scaleX = 1.0 + 0.65 * press + stretch;
+        float scaleY = 1.0 + 0.95 * press - stretch * 0.32;
+        float travel = max(uSize.x - 32.0 - 156.0, 0.0);
+        vec2 dialCenter = vec2(94.0 + travel * uProgress, uSize.y * 0.5);
+        vec2 dialHalfSize = vec2(78.0 * scaleX, 54.0 * scaleY);
+        float radius = 54.0 * scaleY;
+        vec2 q = p - dialCenter;
+        float dialDistance = sdRoundBox(q, dialHalfSize, radius);
+        float aa = max(fwidth(dialDistance) * 0.8, 0.5 / uDpr);
+        float dialMask = 1.0 - smoothstep(-aa, aa, dialDistance);
+
+        float shadow = exp(-max(dialDistance, 0.0) * 0.11) * 0.28;
+        color *= 1.0 - shadow;
+
+        vec2 gradient = vec2(dFdx(dialDistance), -dFdy(dialDistance));
+        float gradientLength = length(gradient);
+        vec2 normal = gradientLength > 0.0001
+          ? gradient / gradientLength
+          : normalize(q + vec2(0.0001, 0.0));
+
+        float depth = max(-dialDistance, 0.0);
+        float edgeBand = exp(-depth / 9.0);
+        float domeProfile = 1.0 - exp(-depth / 26.0);
+        float surfaceSlope = 2.2 * exp(-depth / 15.0) + 0.04;
+        vec3 incident = normalize(vec3(0.12, -0.06, -1.0));
+        vec3 surfaceNormal = normalize(vec3(normal * surfaceSlope, 1.0));
+        vec3 viewDirection = vec3(0.0, 0.0, 1.0);
+        float fresnel = F0 + (1.0 - F0) *
+          pow(1.0 - max(dot(surfaceNormal, viewDirection), 0.0), 5.0);
+        float opticalThickness = 7.0 + 20.0 * domeProfile;
+        float rayLength = opticalThickness * uGlass;
+
+        vec3 refractedR = refract(incident, surfaceNormal, 1.0 / 1.50);
+        vec3 refractedG = refract(incident, surfaceNormal, 1.0 / 1.46);
+        vec3 refractedB = refract(incident, surfaceNormal, 1.0 / 1.42);
+        vec3 sampleR = trackBackdrop(p + refractedR.xy * rayLength);
+        vec3 sampleG = trackBackdrop(p + refractedG.xy * rayLength);
+        vec3 sampleB = trackBackdrop(p + refractedB.xy * rayLength);
+        vec3 dispersed = vec3(sampleR.r, sampleG.g, sampleB.b);
+        vec3 bentCenter = trackBackdrop(
+          p + refract(incident, surfaceNormal, 1.0 / 1.46).xy * rayLength
+        );
+        vec3 refractedColor = mix(bentCenter, dispersed, 0.18 + 0.82 * edgeBand);
+
+        vec2 lightDirection = normalize(vec2(-0.58, -0.82));
+        float facing = max(dot(normal, lightDirection), 0.0);
+        float rim = exp(-depth / 6.0);
+        float caustic = exp(-pow((depth - 2.0) / 5.0, 2.0)) * pow(facing, 3.0);
+        vec3 reflection = vec3(0.78, 0.86, 1.0) * (fresnel * 1.45);
+        vec3 glassColor = mix(refractedColor, reflection, clamp(fresnel * 1.45, 0.0, 0.9));
+        glassColor += vec3(0.10, 0.14, 0.20) * caustic * rim;
+        glassColor *= 1.0 - rim * 0.12;
+
+        float verticalShade = smoothstep(-54.0 * scaleY, 54.0 * scaleY, q.y);
+        vec3 porcelain = mix(vec3(0.97, 0.97, 0.985), vec3(0.84, 0.85, 0.88), verticalShade);
+        float porcelainRim = 1.0 - smoothstep(0.0, 2.5, max(-dialDistance, 0.0));
+        porcelain = mix(porcelain, porcelain * 0.88, porcelainRim * 0.55);
+        vec3 dialColor = mix(porcelain, glassColor, uGlass);
+
+        color = mix(color, dialColor, dialMask);
+        outColor = vec4(color, 1.0);
+      }
+    `;
+
+    function compileShader(type, source) {
+      const shader = gl.createShader(type);
+      if (!shader) {
+        const message = "WebGL could not allocate a shader.";
+        showRenderError(message);
+        throw new Error(message);
+      }
+
+      gl.shaderSource(shader, source);
+      gl.compileShader(shader);
+      if (!gl.getShaderParameter(shader, gl.COMPILE_STATUS)) {
+        const message = `Shader compilation failed: ${gl.getShaderInfoLog(shader)}`;
+        showRenderError(message);
+        gl.deleteShader(shader);
+        throw new Error(message);
+      }
+      return shader;
+    }
+
+    const vertexShader = compileShader(gl.VERTEX_SHADER, vertexSource);
+    const fragmentShader = compileShader(gl.FRAGMENT_SHADER, fragmentSource);
+    const program = gl.createProgram();
+
+    if (!program) {
+      const message = "WebGL could not allocate a shader program.";
+      showRenderError(message);
+      throw new Error(message);
+    }
+
+    gl.attachShader(program, vertexShader);
+    gl.attachShader(program, fragmentShader);
+    gl.linkProgram(program);
+    gl.deleteShader(vertexShader);
+    gl.deleteShader(fragmentShader);
+
+    if (!gl.getProgramParameter(program, gl.LINK_STATUS)) {
+      const message = `Shader program linking failed: ${gl.getProgramInfoLog(program)}`;
+      showRenderError(message);
+      throw new Error(message);
+    }
+
+    const positionBuffer = gl.createBuffer();
+    if (!positionBuffer) {
+      const message = "WebGL could not allocate the canvas vertex buffer.";
+      showRenderError(message);
+      throw new Error(message);
+    }
+
+    gl.bindBuffer(gl.ARRAY_BUFFER, positionBuffer);
+    gl.bufferData(
+      gl.ARRAY_BUFFER,
+      new Float32Array([-1, -1, 1, -1, -1, 1, 1, 1]),
+      gl.STATIC_DRAW
+    );
+
+    const positionLocation = gl.getAttribLocation(program, "aPosition");
+    gl.useProgram(program);
+    gl.enableVertexAttribArray(positionLocation);
+    gl.vertexAttribPointer(positionLocation, 2, gl.FLOAT, false, 0, 0);
+
+    const uniforms = {
+      size: gl.getUniformLocation(program, "uSize"),
+      canvasSize: gl.getUniformLocation(program, "uCanvasSize"),
+      canvasOffset: gl.getUniformLocation(program, "uCanvasOffset"),
+      dpr: gl.getUniformLocation(program, "uDpr"),
+      progress: gl.getUniformLocation(program, "uProgress"),
+      spring: gl.getUniformLocation(program, "uSpring"),
+      glass: gl.getUniformLocation(program, "uGlass"),
+      velocity: gl.getUniformLocation(program, "uVelocity")
+    };
+
+    const longPressDelay = 50;
+    const trackPadding = 16;
+    const dialWidth = 156;
+    const dialHeight = 108;
+    const canvasGutter = 40;
+    let trackWidth = 340;
+    let trackHeight = 140;
+    let canvasWidth = trackWidth + canvasGutter * 2;
+    let canvasHeight = trackHeight + canvasGutter * 2;
+    let deviceScale = 1;
+    let sliderPosition = 0;
+    let sliderVelocity = 0;
+    let targetPosition = 0;
+    let springValue = 0;
+    let springVelocity = 0;
+    let springTarget = 0;
+    let glassValue = 0;
+    let glassTarget = 0;
+    let isPointerDown = false;
+    let pointerDownOnDial = false;
+    let pointerCanDrag = false;
+    let glassActivated = false;
+    let didMove = false;
+    let pointerStartX = 0;
+    let pointerStartY = 0;
+    let pointerGrabOffsetX = 0;
+    let lastPointerMoveTime = 0;
+    let longPressTimer = null;
+    let rafId = null;
+    let trackRect = track.getBoundingClientRect();
+    let lastFrameTime = performance.now();
+    let lastCheckedValue = false;
+
+    function resizeCanvas() {
+      const rect = track.getBoundingClientRect();
+      trackRect = rect;
+      trackWidth = rect.width;
+      trackHeight = rect.height;
+      canvasWidth = trackWidth + canvasGutter * 2;
+      canvasHeight = trackHeight + canvasGutter * 2;
+      deviceScale = Math.min(window.devicePixelRatio || 1, 2);
+      const pixelWidth = Math.round(canvasWidth * deviceScale);
+      const pixelHeight = Math.round(canvasHeight * deviceScale);
+
+      if (canvas.width !== pixelWidth || canvas.height !== pixelHeight) {
+        canvas.width = pixelWidth;
+        canvas.height = pixelHeight;
+        gl.viewport(0, 0, pixelWidth, pixelHeight);
+      }
+      ensureLoop();
+    }
+
+    function getTravel() {
+      return Math.max(trackWidth - trackPadding * 2 - dialWidth, 0);
+    }
+
+    function pointFromEvent(event) {
+      return {
+        x: (event.clientX - trackRect.left) * (trackWidth / trackRect.width),
+        y: (event.clientY - trackRect.top) * (trackHeight / trackRect.height)
+      };
+    }
+
+    function isInsideDial(point) {
+      const press = Math.max(springValue, 0);
+      const scaleX = 1.0 + 0.45 * press;
+      const scaleY = 1.0 + 0.50 * press;
+      const halfWidth = (dialWidth * 0.5) * scaleX;
+      const halfHeight = (dialHeight * 0.5) * scaleY;
+      const radius = (dialHeight * 0.5) * scaleY;
+      const centerX = trackPadding + dialWidth * 0.5 + getTravel() * sliderPosition;
+      const qx = Math.abs(point.x - centerX) - (halfWidth - radius);
+      const qy = Math.abs(point.y - trackHeight * 0.5) - (halfHeight - radius);
+      return Math.hypot(Math.max(qx, 0), Math.max(qy, 0)) +
+        Math.min(Math.max(qx, qy), 0) <= radius;
+    }
+
+    function setTargetPosition(position) {
+      targetPosition = Math.min(1, Math.max(0, position));
+      ensureLoop();
+    }
+
+    function beginPointer(event) {
+      if (event.button !== 0 || isPointerDown) return;
+      event.preventDefault();
+
+      trackRect = track.getBoundingClientRect();
+      const point = pointFromEvent(event);
+      const onTrack = point.x >= 0 && point.x <= trackWidth &&
+        point.y >= 0 && point.y <= trackHeight;
+      const onDial = isInsideDial(point);
+      if (!onTrack && !onDial) return;
+
+      isPointerDown = true;
+      didMove = false;
+      pointerStartX = point.x;
+      pointerStartY = point.y;
+      pointerDownOnDial = onDial;
+      pointerCanDrag = onTrack || onDial;
+      glassActivated = false;
+      pointerGrabOffsetX = onDial
+        ? point.x - (trackPadding + dialWidth * 0.5 + getTravel() * sliderPosition)
+        : 0;
+      lastPointerMoveTime = event.timeStamp;
+      canvas.setPointerCapture(event.pointerId);
+
+      if (pointerDownOnDial) {
+        springTarget = 0.16;
+        longPressTimer = window.setTimeout(() => {
+          if (!isPointerDown || didMove) return;
+          glassActivated = true;
+          springTarget = 1;
+          glassTarget = 1;
+          ensureLoop();
+        }, longPressDelay);
+      }
+      ensureLoop();
+    }
+
+    function movePointer(event) {
+      if (!isPointerDown) return;
+      const point = pointFromEvent(event);
+      const deltaX = point.x - pointerStartX;
+      const deltaY = point.y - pointerStartY;
+
+      if (!didMove && Math.hypot(deltaX, deltaY) > 4) {
+        didMove = true;
+        window.clearTimeout(longPressTimer);
+        longPressTimer = null;
+        if (!glassActivated) {
+          springTarget = 0;
+          glassTarget = 0;
+        }
+      }
+
+      if (pointerCanDrag && didMove) {
+        const travel = getTravel();
+        const elapsed = Math.max((event.timeStamp - lastPointerMoveTime) / 1000, 1 / 240);
+        const previousPosition = sliderPosition;
+        const targetCenter = point.x - pointerGrabOffsetX;
+        sliderPosition = travel === 0
+          ? 0
+          : Math.min(
+            1,
+            Math.max(0, (targetCenter - trackPadding - dialWidth * 0.5) / travel)
+          );
+        sliderVelocity = Math.min(
+          6,
+          Math.max(-6, (sliderPosition - previousPosition) / elapsed)
+        );
+        targetPosition = sliderPosition;
+      }
+      lastPointerMoveTime = event.timeStamp;
+      ensureLoop();
+    }
+
+    function endPointer(event, cancelled = false) {
+      if (!isPointerDown) return;
+      isPointerDown = false;
+      window.clearTimeout(longPressTimer);
+      longPressTimer = null;
+      springTarget = 0;
+      glassTarget = 0;
+      glassActivated = false;
+      pointerCanDrag = false;
+
+      if (cancelled) {
+        setTargetPosition(sliderPosition < 0.5 ? 0 : 1);
+      } else if (didMove) {
+        setTargetPosition(sliderPosition < 0.5 ? 0 : 1);
+      } else {
+        sliderVelocity = 0;
+        setTargetPosition(sliderPosition < 0.5 ? 1 : 0);
+      }
+
+      if (canvas.hasPointerCapture(event.pointerId)) {
+        canvas.releasePointerCapture(event.pointerId);
+      }
+      ensureLoop();
+    }
+
+    function toggleFromKeyboard() {
+      setTargetPosition(sliderPosition < 0.5 ? 1 : 0);
+    }
+
+    track.addEventListener("pointerdown", beginPointer);
+    track.addEventListener("pointermove", movePointer);
+    track.addEventListener("pointerup", (event) => endPointer(event));
+    track.addEventListener("pointercancel", (event) => endPointer(event, true));
+
+    track.addEventListener("keydown", (event) => {
+      if ((event.key !== "Enter" && event.key !== " ") || event.repeat) return;
+      event.preventDefault();
+      toggleFromKeyboard();
+    });
+
+    track.addEventListener("click", (event) => {
+      if (event.detail !== 0) return;
+      toggleFromKeyboard();
+    });
+
+    function updateSpring(value, velocity, target, delta, stiffness, damping) {
+      const acceleration = (target - value) * stiffness - velocity * damping;
+      velocity += acceleration * delta;
+      value += velocity * delta;
+      return { value, velocity };
+    }
+
+    function render(now) {
+      rafId = null;
+      const delta = Math.min((now - lastFrameTime) / 1000, 0.032);
+      lastFrameTime = now;
+
+      if (prefersReducedMotion) {
+        springValue = springTarget;
+        springVelocity = 0;
+        glassValue = glassTarget;
+        if (isPointerDown && pointerCanDrag) {
+          if (!didMove) targetPosition = sliderPosition;
+        } else {
+          sliderPosition = targetPosition;
+          sliderVelocity = 0;
+        }
+      } else {
+        const pressSpring = updateSpring(
+          springValue,
+          springVelocity,
+          springTarget,
+          delta,
+          260,
+          28
+        );
+        springValue = pressSpring.value;
+        springVelocity = pressSpring.velocity;
+
+        if (isPointerDown && pointerCanDrag) {
+          if (!didMove) targetPosition = sliderPosition;
+        } else {
+          const slideSpring = updateSpring(
+            sliderPosition,
+            sliderVelocity,
+            targetPosition,
+            delta,
+            190,
+            26
+          );
+          sliderPosition = slideSpring.value;
+          sliderVelocity = slideSpring.velocity;
+
+          if (sliderPosition < 0 || sliderPosition > 1) {
+            const impact = Math.min(Math.abs(sliderVelocity), 6);
+            springVelocity += impact * 0.035;
+            sliderVelocity = sliderPosition < 0 ? impact * 0.12 : -impact * 0.12;
+            sliderPosition = Math.min(1, Math.max(0, sliderPosition));
+          }
+          if (Math.abs(targetPosition - sliderPosition) < 0.0005 &&
+              Math.abs(sliderVelocity) < 0.0005) {
+            sliderPosition = targetPosition;
+            sliderVelocity = 0;
+          }
+        }
+
+        glassValue += (glassTarget - glassValue) * (1.0 - Math.exp(-delta * 20.0));
+      }
+
+      const checked = (isPointerDown ? sliderPosition : targetPosition) >= 0.5;
+      if (checked !== lastCheckedValue) {
+        track.setAttribute("aria-checked", String(checked));
+        lastCheckedValue = checked;
+      }
+
+      gl.uniform2f(uniforms.size, trackWidth, trackHeight);
+      gl.uniform2f(uniforms.canvasSize, canvasWidth, canvasHeight);
+      gl.uniform2f(uniforms.canvasOffset, canvasGutter, canvasGutter);
+      gl.uniform1f(uniforms.dpr, deviceScale);
+      gl.uniform1f(uniforms.progress, Math.min(1, Math.max(0, sliderPosition)));
+      gl.uniform1f(uniforms.spring, springValue);
+      gl.uniform1f(uniforms.glass, glassValue);
+      gl.uniform1f(uniforms.velocity, sliderVelocity);
+      gl.drawArrays(gl.TRIANGLE_STRIP, 0, 4);
+
+      const isSettled =
+        !isPointerDown &&
+        Math.abs(springTarget - springValue) < 0.0005 &&
+        Math.abs(springVelocity) < 0.0005 &&
+        Math.abs(targetPosition - sliderPosition) < 0.0005 &&
+        Math.abs(sliderVelocity) < 0.0005 &&
+        Math.abs(glassTarget - glassValue) < 0.0005;
+
+      if (!isSettled) rafId = requestAnimationFrame(render);
+    }
+
+    function ensureLoop() {
+      if (rafId !== null) return;
+      lastFrameTime = performance.now();
+      rafId = requestAnimationFrame(render);
+    }
+
+    resizeCanvas();
+    new ResizeObserver(resizeCanvas).observe(track);
+    window.addEventListener("resize", resizeCanvas);
+    window.addEventListener("scroll", () => {
+      trackRect = track.getBoundingClientRect();
+    }, { passive: true });
+    ensureLoop();
+    }
+  </script>
+</body>
+</html>
