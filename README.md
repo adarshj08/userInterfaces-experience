@@ -1,2 +1,3 @@
 # userInterfaces-experience
-These are some ui/ux component i designed or copied myself
+
+A collection of UI components I designed, reverse-engineered, and made my own. Use them, break them, make them better.
